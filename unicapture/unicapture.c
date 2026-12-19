@@ -1,6 +1,7 @@
 #include "unicapture.h"
 #include "converter.h"
 #include "log.h"
+#include "rate_check.h"
 #include "utils.h"
 #include <dlfcn.h>
 #include <libyuv.h>
@@ -103,13 +104,25 @@ void* unicapture_vsync_handler(void* data)
 {
     unicapture_state_t* this = (unicapture_state_t*)data;
 
+    rate_check_t rate = { 0 };
+
     INFO("vsync thread starting...");
 
     while (this->vsync_thread_running) {
         if (this->vsync && this->video_capture_running && !this->video_capture_restart && this->video_capture->wait) {
-            if ((this->video_capture->wait(this->video_capture->state)) == -99) { // stop video capture (will be started again in unicapture_run())
+            const int ret = this->video_capture->wait(this->video_capture->state);
+            if (ret == -99) { // stop video capture (will be started again in unicapture_run())
                 INFO("Video capture restart requested.");
                 this->video_capture_restart = true;
+            } else if (ret == 0 && strstr(this->video_capture->name, "libvtcapture") != NULL) {
+                // Only vtcapture is known to keep its frame divider (see rate_check.h).
+                double source_fps;
+                __atomic_load(&this->source_fps, &source_fps, __ATOMIC_RELAXED);
+                if (rate_check_frame(&rate, getticks_us(), source_fps, this->fps)) {
+                    INFO("Video capture rate does not fit a %.2f fps source, restarting it.", source_fps);
+                    this->video_capture_rate_restart = getticks_us();
+                    this->video_capture_restart = true;
+                }
             }
         } else {
             usleep(1000000 / (this->fps == 0 ? 30 : this->fps));
@@ -212,6 +225,10 @@ void* unicapture_run(void* data)
         }
 
         uint64_t frame_acquired = getticks_us();
+        // Keep the last picture while capture restarts for its frame rate: without
+        // the video, the lights would go dark for a moment.
+        const bool hold = video_frame.pixel_format == PIXFMT_INVALID && this->video_capture_rate_restart != 0
+            && frame_acquired - this->video_capture_rate_restart < 500000;
         pixel_format_t target_format = this->target_format;
         pixel_format_t blend_format = (target_format == PIXFMT_RGB || target_format == PIXFMT_ARGB) ? PIXFMT_ARGB : PIXFMT_YUV420_SEMI_PLANAR;
 
@@ -349,11 +366,11 @@ void* unicapture_run(void* data)
             INFO("Buffer dumped to: %s", filename);
         }
 
-        if (this->callback != NULL && (target_format == PIXFMT_RGB || target_format == PIXFMT_ARGB)) {
+        if (!hold && this->callback != NULL && (target_format == PIXFMT_RGB || target_format == PIXFMT_ARGB)) {
             this->callback(this->callback_data, final_frame.width, final_frame.height, final_frame.planes[0].buffer);
         }
 
-        if (this->callback_nv12 != NULL && target_format == PIXFMT_YUV420_SEMI_PLANAR) {
+        if (!hold && this->callback_nv12 != NULL && target_format == PIXFMT_YUV420_SEMI_PLANAR) {
             this->callback_nv12(this->callback_data, final_frame.width, final_frame.height, final_frame.planes[0].buffer,
                 final_frame.planes[1].buffer, final_frame.planes[0].stride, final_frame.planes[1].stride);
         }
